@@ -24,6 +24,7 @@ import cors from 'cors';
 import bodyParser from 'body-parser';
 import nodemailer from 'nodemailer';
 import os from 'node:os';
+import crypto from 'node:crypto';
 
 const router = express();
 const port = 3001;
@@ -165,85 +166,153 @@ router.post('/createFolder', async (req, res) => {
   }
 });
 
+// ---- sync state --------------------------------------------------------------------------------
+// Each workspace folder keeps .cadvc-sync.json: for every file, the cloud generation it was last
+// synced to and the MD5 of the local copy at that moment. A file has "changed locally" when its MD5
+// differs from the recorded one, and "changed in the cloud" when the live generation differs.
+const SYNC_MANIFEST = '.cadvc-sync.json';
+const workspaceDir = (folderName) => path.join(documentsFilePath, 'CAD-VC', bucketName, folderName);
+const readManifest = (dir) => { try { return JSON.parse(fs.readFileSync(path.join(dir, SYNC_MANIFEST), 'utf8')); } catch { return {}; } };
+const writeManifest = (dir, m) => fs.writeFileSync(path.join(dir, SYNC_MANIFEST), JSON.stringify(m, null, 1));
+const md5Of = (buf) => crypto.createHash('md5').update(buf).digest('base64');
+const md5File = (p) => md5Of(fs.readFileSync(p));
+const conflictCopyName = (name, generation) => {
+  const ext = path.extname(name);
+  return `${path.basename(name, ext)}.cloud-g${generation}${ext}`;
+};
+const isPreconditionFailure = (error) => error && (error.code === 412 || /precondition/i.test(error.message || ''));
+
 router.post('/folderSync', async (req, res) => {
   try {
-    console.log("Received bucket name: " + bucketName);
     const folderName = req.body.folderName;
-    console.log("Received folder name: ", folderName);
-
+    console.log(`Syncing ${bucketName}/${folderName}`);
     const bucket = storage.bucket(bucketName);
     const filePath = folderName + '/';
-    console.log("FilePath: ", filePath);
+    const localFolderPath = workspaceDir(folderName);
+    fs.mkdirSync(localFolderPath, { recursive: true });
+    const manifest = readManifest(localFolderPath);
+    const result = { downloaded: [], uploaded: [], unchanged: [], conflicts: [], errors: [] };
 
-    const localFolderPath = documentsFilePath + '/' + 'CAD-VC' + '/' + bucketName + '/' + folderName + '/'; 
-
-    fs.mkdirSync(localFolderPath, { recursive: true }); 
-
-    const [cloudFiles] = await bucket.getFiles({ prefix: filePath }); 
+    const [cloudFiles] = await bucket.getFiles({ prefix: filePath });
 
     for (const cloudFile of cloudFiles) {
       if (cloudFile.name === filePath) continue; // folder marker object, not a CAD file
-      const localFileName = path.basename(cloudFile.name);
-      const localFilePath = path.join(localFolderPath, localFileName);
+      const name = path.basename(cloudFile.name);
+      const localFilePath = path.join(localFolderPath, name);
+      const cloudGen = String(cloudFile.metadata.generation);
+      const base = manifest[name];
+
+      const conflict = async (reason) => {
+        const copy = conflictCopyName(name, cloudGen);
+        await cloudFile.download({ destination: path.join(localFolderPath, copy) });
+        manifest[name] = { ...(base || {}), conflictGeneration: cloudGen };
+        result.conflicts.push({ file: name, cloudGeneration: cloudGen, cloudCopy: copy, reason });
+        console.log(`CONFLICT ${name}: ${reason}. Cloud version saved as ${copy}; local file left untouched.`);
+      };
 
       try {
-        const localStat = fs.existsSync(localFilePath) ? fs.statSync(localFilePath) : null;
-        const cloudUpdatedTimestamp = new Date(cloudFile.metadata.updated);
-        const timestampThreshold = 1000; 
-
-        if (localStat) {
-          const localTimestamp = localStat.mtime.getTime();
-          console.log('Local Time Stamp: ', localStat.mtime.getTime());
-          const cloudTimestamp = new Date(cloudUpdatedTimestamp).getTime();
-          console.log('Cloud Time Stamp: ', cloudTimestamp);
-
-          const timestampDifference = (localTimestamp - cloudTimestamp);
-          console.log('Timestamp Difference: ', timestampDifference);
-
-          if (timestampDifference > timestampThreshold) {
-            console.log(`Local file ${localFileName} is newer. Uploading to cloud.`);
-            await bucket.upload(localFilePath, { destination: filePath + localFileName });
-          } else {
-            console.log(`Cloud file ${localFileName} is newer or timestamps are the same. Downloading from cloud.`);
-            await cloudFile.download({ destination: localFilePath });
-          }
-        } else {
-          console.log(`Local file ${localFileName} does not exist. Downloading from cloud.`);
+        if (!fs.existsSync(localFilePath)) {
           await cloudFile.download({ destination: localFilePath });
+          manifest[name] = { generation: cloudGen, md5: md5File(localFilePath) };
+          result.downloaded.push(name);
+          continue;
         }
-        
+        const localMd5 = md5File(localFilePath);
+        if (localMd5 === cloudFile.metadata.md5Hash) {          // identical content: just record it
+          manifest[name] = { generation: cloudGen, md5: localMd5 };
+          result.unchanged.push(name);
+          continue;
+        }
+        // A conflict is resolved by merging into the local file and deleting the .cloud-g copy;
+        // the local file then counts as based on the generation that was in conflict.
+        let baseGen = base && base.generation;
+        if (base && base.conflictGeneration) {
+          if (fs.existsSync(path.join(localFolderPath, conflictCopyName(name, base.conflictGeneration)))) {
+            result.conflicts.push({ file: name, cloudGeneration: cloudGen, cloudCopy: conflictCopyName(name, base.conflictGeneration),
+              reason: 'unresolved: merge into the local file, then delete the .cloud copy and sync again' });
+            continue;
+          }
+          baseGen = base.conflictGeneration;
+        }
+        if (!baseGen) { await conflict('local file was never synced and differs from the cloud'); continue; }
+
+        const localChanged = !base || base.conflictGeneration || localMd5 !== base.md5;
+        const cloudChanged = cloudGen !== baseGen;
+
+        if (cloudChanged && !localChanged) {
+          await cloudFile.download({ destination: localFilePath });
+          manifest[name] = { generation: cloudGen, md5: md5File(localFilePath) };
+          result.downloaded.push(name);
+        } else if (localChanged && !cloudChanged) {
+          const data = fs.readFileSync(localFilePath);
+          try {
+            // only succeeds if nobody else has written a newer generation since our base
+            await cloudFile.save(data, { resumable: false, preconditionOpts: { ifGenerationMatch: baseGen } });
+          } catch (error) {
+            if (isPreconditionFailure(error)) { await conflict('cloud changed while uploading'); continue; }
+            throw error;
+          }
+          manifest[name] = { generation: String(cloudFile.metadata.generation), md5: md5Of(data) };
+          result.uploaded.push(name);
+        } else {
+          await conflict('changed both locally and in the cloud since last sync');
+        }
       } catch (error) {
-        console.error(`Error processing file ${localFileName}:`, error);
+        console.error(`Error processing file ${name}:`, error);
+        result.errors.push({ file: name, error: error.message });
       }
     }
+    writeManifest(localFolderPath, manifest);
 
-    res.status(200).send('Folder synced successfully');
-    console.log('Folder synced successfully');
+    const status = result.errors.length ? 500 : result.conflicts.length ? 409 : 200;
+    const message = status === 200 ? 'Folder synced successfully'
+      : status === 409 ? `Sync conflict on ${result.conflicts.map((c) => c.file).join(', ')}. Your local files were kept; the cloud versions were saved next to them as .cloud-g<generation> copies.`
+      : 'Some files failed to sync';
+    console.log(message, JSON.stringify(result));
+    res.status(status).json({ message, ...result });
   } catch (error) {
     console.error(error);
-    res.status(500).send('Error syncing folder');
-    console.log('Error syncing folder');
+    res.status(500).json({ message: 'Error syncing folder: ' + error.message });
   }
 });
 
 router.post('/upload', upload.single('file'), async (req, res) => {
   try {
     const filename = req.file.originalname;
-    console.log("Recieved file name: ", filename);
     const folderName = req.body.folderName;
+    console.log(`Upload ${bucketName}/${folderName}/${filename}`);
 
     const bucket = storage.bucket(bucketName);
-    const emptyFilePath = folderName + '/';
-    console.log("EmptyFilePath: ", emptyFilePath);
-    const file = bucket.file(emptyFilePath + filename);
-    await file.save(req.file.buffer, { resumable: false });
+    const file = bucket.file(folderName + '/' + filename);
+    const localFolderPath = workspaceDir(folderName);
+    const manifest = readManifest(localFolderPath);
 
+    // Refuse to upload over a cloud version this user has never synced (someone else's newer work).
+    let ifGenerationMatch = 0; // 0 = object must not exist yet
+    const [exists] = await file.exists();
+    if (exists) {
+      const [meta] = await file.getMetadata();
+      const live = String(meta.generation);
+      const base = manifest[filename] && manifest[filename].generation;
+      if (base !== live) {
+        return res.status(409).send(`Conflict: ${folderName}/${filename} has a version (generation ${live}) you have not synced. Sync the folder, merge your changes, then upload again.`);
+      }
+      ifGenerationMatch = live;
+    }
+    await file.save(req.file.buffer, { resumable: false, preconditionOpts: { ifGenerationMatch } });
+
+    // If the uploaded bytes are the workspace copy, record the new generation as its base.
+    const localFilePath = path.join(localFolderPath, filename);
+    if (fs.existsSync(localFilePath) && md5File(localFilePath) === md5Of(req.file.buffer)) {
+      manifest[filename] = { generation: String(file.metadata.generation), md5: md5Of(req.file.buffer) };
+      writeManifest(localFolderPath, manifest);
+    }
     res.status(200).send('File uploaded successfully');
     console.log('File uploaded successfully');
   } catch (error) {
     console.error(error);
-    res.status(error.code === 403 ? 409 : 500).send('Error uploading file: ' + error.message);
-    console.log('Error uploading file');
+    const status = (error.code === 403 || isPreconditionFailure(error)) ? 409 : 500;
+    res.status(status).send('Error uploading file: ' + error.message);
   }
 });
 

@@ -46,6 +46,7 @@ function FileUpload() {
     } catch (error) {
       // Handle error
       console.log(error);
+      alert((error.response && error.response.data) || 'Upload failed');
     }
   };
 

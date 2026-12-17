@@ -32,8 +32,11 @@ function FolderSync() {
       );
 
       console.log(response.data);
+      alert(response.data.message);
     } catch (error) {
       console.error(error);
+      const data = error.response && error.response.data;
+      alert((data && (data.message || data)) || 'Folder sync failed');
     }
   };
 
