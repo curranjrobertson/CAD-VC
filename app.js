@@ -64,9 +64,11 @@ router.post('/createbucket', async (req, res) => {
     });
     console.log(`Bucket ${bucketName} created successfully.`);
     const versioning = await storage.bucket(bucketName).setMetadata({versioning: {enabled: true}});
-    console.log(`Versioning is disabled for bucket ${bucketName}`);
+    console.log(`Versioning is enabled for bucket ${bucketName}`);
+    res.status(200).send(`Project ${bucketName} created with versioning enabled`);
   } catch (error) {
     console.error('Error creating bucket:', error);
+    res.status(500).send('Error creating project: ' + error.message);
   }
 });
 
@@ -76,8 +78,10 @@ router.post('/setworkingbucket', async (req, res) => {
     console.log('Recieved bucket name: ', bucketName);
     const bucket = storage.bucket(bucketName);
     console.log('Bucket set successfully.');
+    res.status(200).send(`Working project set to ${bucketName}`);
   } catch (error) {
     console.error('Error setting bucket:', error);
+    res.status(500).send('Error setting project: ' + error.message);
   }
 });
 
@@ -133,12 +137,14 @@ router.post('/adduser', async (req, res) => {
     // });
 
 
+    res.status(200).send(`Added ${userEmail} to ${bucketName}`);
   } catch (error) {
     console.error('Error adding user to bucket:', error);
+    res.status(500).send('Error adding user: ' + error.message);
   }
 });
 
-router.post('/createFolder', (req, res) => {
+router.post('/createFolder', async (req, res) => {
   try {
     console.log("Recieved bucket name: " + bucketName);
     const folderName = req.body.folderName;
@@ -148,7 +154,7 @@ router.post('/createFolder', (req, res) => {
     const emptyFilePath = folderName + '/';
     const file = bucket.file(emptyFilePath);
     
-    file.save('');
+    await file.save('');
 
     res.status(200).send('Folder created successfully');
     console.log('Folder created successfully');
@@ -176,6 +182,7 @@ router.post('/folderSync', async (req, res) => {
     const [cloudFiles] = await bucket.getFiles({ prefix: filePath }); 
 
     for (const cloudFile of cloudFiles) {
+      if (cloudFile.name === filePath) continue; // folder marker object, not a CAD file
       const localFileName = path.basename(cloudFile.name);
       const localFilePath = path.join(localFolderPath, localFileName);
 
@@ -195,7 +202,7 @@ router.post('/folderSync', async (req, res) => {
 
           if (timestampDifference > timestampThreshold) {
             console.log(`Local file ${localFileName} is newer. Uploading to cloud.`);
-            await cloudFile.save(filePath + localFileName);
+            await bucket.upload(localFilePath, { destination: filePath + localFileName });
           } else {
             console.log(`Cloud file ${localFileName} is newer or timestamps are the same. Downloading from cloud.`);
             await cloudFile.download({ destination: localFilePath });
@@ -229,15 +236,13 @@ router.post('/upload', upload.single('file'), async (req, res) => {
     const emptyFilePath = folderName + '/';
     console.log("EmptyFilePath: ", emptyFilePath);
     const file = bucket.file(emptyFilePath + filename);
-    const stream = file.createWriteStream();
-
-    stream.end(req.file.buffer); 
+    await file.save(req.file.buffer, { resumable: false });
 
     res.status(200).send('File uploaded successfully');
     console.log('File uploaded successfully');
   } catch (error) {
     console.error(error);
-    res.status(500).send('Error uploading file');
+    res.status(error.code === 403 ? 409 : 500).send('Error uploading file: ' + error.message);
     console.log('Error uploading file');
   }
 });
@@ -261,7 +266,10 @@ router.post('/downloadpreviousversion', upload.single('file'), async (req, res) 
       files.forEach(file => {
         console.log(file.name, file.generation);
       });
-      const generationNumbers = files.map((file) => file.metadata.generation);
+      const generationNumbers = files
+        .filter((file) => file.name === filePath + fileName)
+        .map((file) => file.metadata.generation)
+        .sort((a, b) => (BigInt(b) > BigInt(a) ? 1 : -1)); // newest first
       
       return generationNumbers;
     }
@@ -269,22 +277,28 @@ router.post('/downloadpreviousversion', upload.single('file'), async (req, res) 
     const generationNumbers = await listGenerations(bucket, filePath, fileName);
     console.log('Generation Numbers: ', generationNumbers);
 
-    const previousGeneration = generationNumbers[version];
+    const previousGeneration = generationNumbers[Number(version)];
+    if (previousGeneration === undefined) {
+      return res.status(404).send(`Only ${generationNumbers.length} versions exist`);
+    }
     console.log('Previous Generation: ', previousGeneration); 
     const file = bucket.file(filePath + fileName, {generation: previousGeneration});
     const localFolderPath = './documents/' + folderName + '/'; 
     
 
     const localFilePath = path.join(localFolderPath, fileName);
-    const fileExists = await file.exists();
+    const [fileExists] = await file.exists();
     if (!fileExists) {
       console.log('File does not exist');
-    return;
-}
+      return res.status(404).send('Version not found');
+    }
+    fs.mkdirSync(localFolderPath, { recursive: true });
     await file.download({ destination: localFilePath });
     console.log(`Previous version downloaded to ${localFilePath}`);
+    res.status(200).send(`Generation ${previousGeneration} downloaded to ${localFilePath}`);
   } catch (error) {
     console.error('Error downloading previous version:', error);
+    res.status(500).send('Error downloading previous version: ' + error.message);
   }
 });
 
@@ -296,15 +310,14 @@ router.post('/lockfolder', async (req, res) => {
     console.log("Received folder name: ", folderName);
     const retentionPeriod = 3600;
 
-    const versioning = await storage.bucket(bucketName).setMetadata({versioning: {enabled: false}});
-    console.log(`Versioning is enabled for bucket ${bucketName}`);
-
     const folderPath = folderName + '/';
     const [metadata] = await storage.bucket(bucketName).setRetentionPeriod(retentionPeriod);
     console.log(`Bucket ${bucketName} retention period set for ${metadata.retentionPolicy.retentionPeriod} seconds.`);
+    res.status(200).send(`Project locked for ${retentionPeriod} s (applies to every folder in the bucket)`);
   }
   catch (error) {
     console.log(error);
+    res.status(500).send('Error locking: ' + error.message);
   }
 });
 
@@ -326,8 +339,10 @@ router.post('/unlockfolder', async (req, res) => {
       const versioning = await storage.bucket(bucketName).setMetadata({versioning: {enabled: true}});
       console.log(`Versioning is enabled for bucket ${bucketName}`);
     }
+    res.status(200).send('Project unlocked');
   }
   catch (error) {
     console.log(error);
+    res.status(500).send('Error unlocking: ' + error.message);
   }
 });
